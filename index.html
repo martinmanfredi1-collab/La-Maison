@@ -220,6 +220,7 @@ button{font-size:16px}
     <label>Precio por persona $ <input id="precio" type="number" min="0" step="100"></label>
     <label>Mesas <input id="nmesas" type="number" min="1" max="60"></label>
     <span id="guardado"></span>
+    <span id="usuarioActual" style="display:none;align-items:center;gap:6px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.35);border-radius:99px;padding:4px 12px;font-size:14px"><span style="width:8px;height:8px;border-radius:50%;background:#7fd67f;display:inline-block"></span><span id="usuarioEmail"></span></span>
   </div>
 </header>
 
@@ -1349,8 +1350,16 @@ async function cargarDeNube(){
   }
   return true;
 }
+function mostrarUsuario(session){
+  const email = session && session.user ? session.user.email : '';
+  if(!email) return;
+  $('usuarioEmail').textContent = email;
+  $('usuarioActual').style.display = 'inline-flex';
+  $('usuarioActual').title = 'Sesión iniciada como ' + email;
+}
 async function arranqueNube(){
   $('login').style.display = 'none';
+  if(SB){ const {data} = await SB.auth.getSession(); mostrarUsuario(data && data.session); }
   const ok = await cargarDeNube();
   if(!ok){ $('login').style.display = 'flex'; return; }
   NUBE_LISTA = true;
@@ -1358,9 +1367,10 @@ async function arranqueNube(){
   programarGuardadoNube();
 }
 async function iniciarSesion(){
-  const {error} = await SB.auth.signInWithPassword({email: $('loginEmail').value.trim(), password: $('loginPass').value});
+  const {data, error} = await SB.auth.signInWithPassword({email: $('loginEmail').value.trim(), password: $('loginPass').value});
   if(error){ $('loginErr').textContent = 'Email o contraseña incorrectos.'; return; }
   $('loginErr').textContent = '';
+  mostrarUsuario(data);
   arranqueNube();
 }
 async function cerrarSesion(){ if(SB) await SB.auth.signOut(); location.reload(); }
