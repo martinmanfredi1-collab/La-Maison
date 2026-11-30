@@ -211,7 +211,7 @@ button{font-size:16px}
     <button data-v="mesas" onclick="setVista('mesas')">Mesas</button>
     <button data-v="productos" onclick="setVista('productos')">Productos</button>
     <button data-v="cierre" onclick="setVista('cierre')">Cierre de caja</button>
-    <button onclick="abrirCaja()">Apertura de caja</button>
+    <button onclick="abrirModalCaja('abrir')">Apertura de caja</button>
     <button data-v="cerradas" id="btnCobradas" onclick="setVista('cerradas')">Mesas cobradas (0)</button>
     <button data-v="gastos" onclick="setVista('gastos')">Gastos</button>
     <button onclick="cerrarSesion()">Salir</button>
@@ -257,6 +257,15 @@ button{font-size:16px}
 <section id="vistaCerradas" style="display:none"></section>
 <section id="vistaGastos" style="display:none"></section>
 
+<!-- MODAL CAJA (apertura / cierre con hora) -->
+<div class="modal" id="cajaModal" onclick="if(event.target===this)cerrarCajaModal()">
+  <div class="modal-box">
+    <h2 id="cajaTitulo"></h2>
+    <p class="muted" id="cajaAyuda"></p>
+    <label>Hora <input id="cajaHora" type="datetime-local" class="input" style="width:100%;margin-top:6px"></label>
+    <div class="modal-acc"><button class="pri" onclick="confirmarCaja()">Confirmar</button><button class="sec" onclick="cerrarCajaModal()">Cancelar</button></div>
+  </div>
+</div>
 <!-- MODAL COMANDA -->
 <div class="modal" id="modal" onclick="if(event.target===this)cerrarModal()">
   <div class="modal-box">
@@ -316,7 +325,7 @@ let S = {...datosIniciales(), vista:'mesas', sel:null, pendiente:null, fechaCier
 function guardar(){
   programarGuardadoNube();
   try{
-    localStorage.setItem(KEY, JSON.stringify({config:S.config, productos:S.productos, mesas:S.mesas, ventas:S.ventas, caja:S.caja, dias:S.dias, gastos:S.gastos}));
+    localStorage.setItem(KEY, JSON.stringify({config:S.config, productos:S.productos, mesas:S.mesas, ventas:S.ventas, caja:S.caja, dias:S.dias, gastos:S.gastos, cajas:S.cajas}));
     $('guardado').textContent = 'Guardado ' + new Date().toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'});
   }catch(e){
     $('guardado').textContent = 'ERROR al guardar';
@@ -327,7 +336,7 @@ function cargar(){
     const raw = localStorage.getItem(KEY);
     if(!raw) return false;
     const d = JSON.parse(raw);
-    S.config = d.config; S.productos = d.productos; S.mesas = d.mesas; S.ventas = d.ventas; S.caja = d.caja || null; S.dias = d.dias || {}; S.gastos = d.gastos || [];
+    S.config = d.config; S.productos = d.productos; S.mesas = d.mesas; S.ventas = d.ventas; S.caja = d.caja || null; S.dias = d.dias || {}; S.gastos = d.gastos || []; S.cajas = d.cajas || [];
     return true;
   }catch(e){ return false; }
 }
@@ -525,21 +534,33 @@ function reiniciarDia(){
 
 
 function resetDia(){
-  const hoyStr = hoy();
-  const ventasHoy = S.ventas.filter(v => diaDe(v.fecha) === hoyStr).length;
-  if(!confirm('RESET DÍA: las ventas de hoy (' + ventasHoy + ') se guardan en "Días guardados" del Cierre de caja, se liberan las mesas y la caja queda sin apertura. ¿Continuar?')) return;
-  const deHoy = S.ventas.filter(v => diaDe(v.fecha) === hoyStr);
+  const r = rangoActivo();
+  const t = turnoAbierto();
+  const ventasR = S.ventas.filter(v => enRango(v.fecha, r));
+  const gastosR = (S.gastos || []).filter(g => enRango(g.cargado, r));
+  if(!confirm('RESET: se guardan las ' + ventasR.length + ' ventas de "' + r.etiqueta + '" en "Días guardados", se liberan las mesas y la caja queda cerrada. ¿Continuar?')) return;
   if(!S.dias) S.dias = {};
-  if(!S.gastos) S.gastos = [];
-  S.dias[hoyStr] = {ventas: deHoy, caja: S.caja, gastos: (S.gastos || []).filter(g => g.fecha === hoyStr), guardado: new Date().toISOString()};
-  S.ventas = S.ventas.filter(v => diaDe(v.fecha) !== hoyStr);
-  S.gastos = (S.gastos || []).filter(g => g.fecha !== hoyStr);
+  if(!S.cajas) S.cajas = [];
+  if(t){
+    t.cierre = new Date().toISOString();
+    S.cajas.push({...t});
+    S.caja = null;
+  }
+  const clave = r.clave;
+  const previo = S.dias[clave];
+  S.dias[clave] = {
+    etiqueta: r.etiqueta,
+    turno: t ? {...t} : null,
+    ventas: previo ? [...previo.ventas, ...ventasR.filter(v => !previo.ventas.some(x => x.id === v.id))] : ventasR,
+    gastos: previo ? [...previo.gastos, ...gastosR.filter(g => !previo.gastos.some(x => x.id === g.id))] : gastosR,
+    guardado: new Date().toISOString()
+  };
+  S.ventas = S.ventas.filter(v => !enRango(v.fecha, r));
+  S.gastos = (S.gastos || []).filter(g => !enRango(g.cargado, r));
   S.mesas = S.mesas.map(m => nuevaMesa(m.id));
-  S.caja = {apertura:null, cierre:null};
   S.sel = null;
-  guardar();
-  renderAll();
-  alert('Día reseteado. Todo quedó en 0. El día quedó guardado en "Días guardados" del Cierre de caja.');
+  guardar(); renderAll();
+  alert('Reset hecho. Todo quedó en 0. El período quedó guardado en "Días guardados".');
 }
 
 /* ---------- Comanda ---------- */
@@ -700,12 +721,12 @@ function renderGastos(){
 }
 
 function renderCerradas(){
-  const hoyStr = hoy();
-  const vs = S.ventas.filter(v => diaDe(v.fecha) === hoyStr).sort((a,b) => new Date(b.fecha) - new Date(a.fecha));
+  const ra = rangoActivo();
+  const vs = S.ventas.filter(v => enRango(v.fecha, ra)).sort((a,b) => new Date(b.fecha) - new Date(a.fecha));
   const total = vs.reduce((a,v) => a + v.total, 0);
   $('vistaCerradas').innerHTML = `
     <div class="card" style="margin-bottom:12px">
-      <h3>Mesas cobradas hoy</h3>
+      <h3>Mesas cobradas · ${esc(ra.etiqueta)}</h3>
       <div class="row"><span>Mesas cobradas</span><b>${vs.length}</b></div>
       <div class="row"><span>Total cobrado</span><b>${fmt(total)}</b></div>
     </div>
@@ -725,8 +746,7 @@ function renderPanel(){
   const p = $('panel');
 
   if(S.sel === null){
-    const hoyStr = hoy();
-    const ventasHoy = S.ventas.filter(v => diaDe(v.fecha) === hoyStr);
+    const ventasHoy = S.ventas.filter(v => enRango(v.fecha, rangoActivo()));
     const ocupadas = S.mesas.filter(m => m.estado === 'ocupada');
     const personas = ventasHoy.reduce((a,v) => a + v.personas, 0) + ocupadas.reduce((a,m) => a + m.personas, 0);
     const cobrado = ventasHoy.reduce((a,v) => a + v.total, 0);
@@ -883,34 +903,102 @@ function renderProductos(){
 /* ---------- Render: Cierre de caja ---------- */
 
 const fechaHora = iso => iso ? new Date(iso).toLocaleString('es-AR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}) : '-';
-function abrirCaja(){
-  if(!S.caja) S.caja = {apertura:null, cierre:null};
-  if(!S.dias) S.dias = {};
-  if(!S.gastos) S.gastos = [];
-  if(S.caja.apertura && !S.caja.cierre){
-    if(!confirm('La caja está abierta desde ' + fechaHora(S.caja.apertura) + '. ¿Querés reemplazar la apertura por la hora de ahora?')) return;
+const aInputLocal = ms => { const d = new Date(ms); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0,16); };
+const fechaCorta = iso => iso ? new Date(iso).toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
+function normalizarCajas(){
+  if(!S.cajas) S.cajas = [];
+  if(S.caja && !S.caja.apertura) S.caja = null;
+  if(S.caja && !S.caja.id) S.caja.id = nid();
+  if(S.caja && S.caja.cierre){
+    if(!S.cajas.some(x => x.id === S.caja.id)) S.cajas.push({...S.caja});
+    S.caja = null;
   }
-  S.caja = {apertura: new Date().toISOString(), cierre: null};
-  guardar(); renderAll();
-  alert('Caja abierta: ' + fechaHora(S.caja.apertura));
+  S.cajas.forEach(t => { if(!t.id) t.id = nid(); });
 }
-function cerrarCaja(){
-  if(!S.caja || !S.caja.apertura){ alert('Primero abrí la caja con el botón Apertura de caja.'); return; }
-  S.caja.cierre = new Date().toISOString();
-  guardar(); renderAll();
-  alert('Caja cerrada: ' + fechaHora(S.caja.cierre));
+function turnoAbierto(){ return S.caja && S.caja.apertura && !S.caja.cierre ? S.caja : null; }
+function rangoDia(dia){
+  const desde = new Date(dia + 'T00:00:00').getTime();
+  return {desde, hasta: desde + 86400000 - 1, turno: null, dia, clave: dia, etiqueta: 'Día ' + dia};
+}
+function rangoMes(m){
+  const [y, mo] = m.split('-').map(Number);
+  return {desde: new Date(y, mo-1, 1).getTime(), hasta: new Date(y, mo, 1).getTime() - 1, turno: null, dia: m, clave: m, etiqueta: 'Mes ' + m};
+}
+function rangoTurno(t){
+  return {
+    desde: new Date(t.apertura).getTime(),
+    hasta: t.cierre ? new Date(t.cierre).getTime() : Infinity,
+    turno: t, dia: null, clave: 'caja-' + t.id,
+    etiqueta: 'Caja ' + fechaCorta(t.apertura) + ' a ' + (t.cierre ? fechaCorta(t.cierre) : 'en curso')
+  };
+}
+function enRango(iso, r){ const t = new Date(iso).getTime(); return t >= r.desde && t <= r.hasta; }
+function rangoActivo(){ const t = turnoAbierto(); return t ? rangoTurno(t) : rangoDia(hoy()); }
+function rangoCierreActual(){
+  const todos = [...(turnoAbierto() ? [S.caja] : []), ...(S.cajas || [])];
+  if(S.rangoCierre && S.rangoCierre.tipo === 'turno'){
+    const t = todos.find(x => x.id === S.rangoCierre.id);
+    if(t) return rangoTurno(t);
+  }
+  if(!S.rangoCierre && turnoAbierto()) return rangoTurno(turnoAbierto());
+  return rangoDia(S.fechaCierre || hoy());
+}
+function setTurnoCierre(id){ S.rangoCierre = id ? {tipo:'turno', id} : {tipo:'dia'}; renderAll(); }
+function renderSelTurno(r){
+  const lista = [...(turnoAbierto() ? [S.caja] : []), ...(S.cajas || [])].sort((a,b) => new Date(b.apertura) - new Date(a.apertura));
+  return `<select class="input" onchange="setTurnoCierre(this.value)" style="width:auto">
+    <option value="">Ver por día</option>
+    ${lista.map(t => `<option value="${t.id}" ${r.turno && r.turno.id === t.id ? 'selected' : ''}>${fechaCorta(t.apertura)} → ${t.cierre ? fechaCorta(t.cierre) : 'en curso'}</option>`).join('')}
+  </select>`;
+}
+let CAJA_MODO = null;
+function abrirModalCaja(modo){
+  if(modo === 'abrir' && turnoAbierto()){ alert('La caja ya está abierta desde ' + fechaCorta(S.caja.apertura) + '. Cerrala primero si querés abrir otra.'); return; }
+  if(modo === 'cerrar' && !turnoAbierto()){ alert('No hay caja abierta. Primero usá Apertura de caja.'); return; }
+  CAJA_MODO = modo;
+  $('cajaTitulo').textContent = modo === 'abrir' ? 'Apertura de caja' : 'Cierre de caja';
+  $('cajaAyuda').textContent = modo === 'abrir'
+    ? 'Poné la hora en que empieza el turno. Lo que se cobre desde esa hora queda en esta caja.'
+    : 'Poné la hora en que termina el turno. Las ventas hasta esa hora quedan en esta caja.';
+  $('cajaHora').value = aInputLocal(Date.now());
+  $('cajaModal').style.display = 'flex';
+}
+function cerrarCajaModal(){ $('cajaModal').style.display = 'none'; CAJA_MODO = null; }
+function confirmarCaja(){
+  const v = $('cajaHora').value;
+  if(!v){ alert('Poné una hora.'); return; }
+  const iso = new Date(v).toISOString();
+  if(CAJA_MODO === 'abrir'){
+    S.caja = {id: nid(), apertura: iso, cierre: null};
+    S.rangoCierre = {tipo:'turno', id: S.caja.id};
+    alert('Caja abierta desde ' + fechaCorta(iso));
+  } else {
+    const t = turnoAbierto();
+    if(!t) return;
+    if(new Date(iso) < new Date(t.apertura)){ alert('La hora de cierre no puede ser anterior a la apertura.'); return; }
+    t.cierre = iso;
+    S.cajas.push({...t});
+    S.caja = null;
+    S.rangoCierre = {tipo:'turno', id: t.id};
+    alert('Caja cerrada. Período: ' + fechaCorta(t.apertura) + ' a ' + fechaCorta(iso));
+  }
+  cerrarCajaModal(); guardar(); renderAll();
 }
 
-function recuperarDia(dia){
-  const d = S.dias && S.dias[dia];
+function recuperarDia(clave){
+  const d = S.dias && S.dias[clave];
   if(!d) return;
-  if(!confirm('Recuperar el día ' + dia + ' (' + d.ventas.length + ' ventas). Se suman a las ventas actuales sin duplicar. ¿Continuar?')) return;
+  if(!confirm('Recuperar "' + (d.etiqueta || clave) + '" (' + d.ventas.length + ' ventas). Se suman a las actuales sin duplicar. ¿Continuar?')) return;
   const ids = new Set(S.ventas.map(v => v.id));
   d.ventas.forEach(v => { if(!ids.has(v.id)) S.ventas.push(v); });
-  if((!S.caja || !S.caja.apertura) && d.caja && d.caja.apertura) S.caja = d.caja;
+  if(!S.gastos) S.gastos = [];
   (d.gastos || []).forEach(g => { if(!S.gastos.some(x => x.id === g.id)) S.gastos.push(g); });
+  if(d.turno){
+    if(!S.cajas) S.cajas = [];
+    if(!S.cajas.some(x => x.id === d.turno.id)) S.cajas.push({...d.turno});
+  }
   guardar(); renderAll();
-  alert('Día ' + dia + ' recuperado.');
+  alert('Recuperado: ' + (d.etiqueta || clave) + '.');
 }
 function borrarDiaGuardado(dia){
   if(!S.dias || !S.dias[dia]) return;
@@ -923,11 +1011,11 @@ function renderDiasGuardados(){
   if(!dias.length) return '<div class="card" style="margin-bottom:12px"><h3>Días guardados</h3><p class="muted">Todavía no hay días guardados. Al usar Reset día, las ventas quedan acá.</p></div>';
   return `<div class="card" style="margin-bottom:12px"><h3>Días guardados</h3>
     ${dias.map(k => { const d = S.dias[k]; const t = d.ventas.reduce((a,v) => a + v.total, 0);
-      return `<div class="row"><span>${k} · ${d.ventas.length} mesas · ${fmt(t)}</span>
+      return `<div class="row"><span>${esc(d.etiqueta || k)} · ${d.ventas.length} mesas · ${fmt(t)}</span>
         <span><button class="sec" onclick="recuperarDia('${k}')">Recuperar</button> <button class="peligro" onclick="borrarDiaGuardado('${k}')">Borrar</button></span></div>`; }).join('')}
   </div>`;
 }
-function setFechaCierre(v){ S.fechaCierre = v; renderAll(); }
+function setFechaCierre(v){ S.fechaCierre = v; S.rangoCierre = {tipo:'dia'}; renderAll(); }
 
 function cardMozos(vs){
   const nombres = [...S.config.mozos.map(w => w.n), 'Sin asignar'];
@@ -943,8 +1031,9 @@ function cardMozos(vs){
 }
 
 function renderCierre(){
-  const dia = S.fechaCierre || hoy();
-  const vs = S.ventas.filter(v => diaDe(v.fecha) === dia).sort((a,b) => new Date(a.fecha) - new Date(b.fecha));
+  const rc = rangoCierreActual();
+  const dia = rc.turno ? rc.etiqueta : rc.dia;
+  const vs = S.ventas.filter(v => enRango(v.fecha, rc)).sort((a,b) => new Date(a.fecha) - new Date(b.fecha));
   const total = vs.reduce((a,v) => a + v.total, 0);
   const personas = vs.reduce((a,v) => a + v.personas, 0);
 
@@ -965,7 +1054,8 @@ function renderCierre(){
     <div class="encabezado-cierre">
       <h2>Cierre de caja</h2>
       <div class="acciones noprint" style="margin:0">
-        <input id="fechaCierreIn" type="date" class="input" value="${dia}" onchange="setFechaCierre(this.value)">
+        ${renderSelTurno(rc)}
+        <input id="fechaCierreIn" type="date" class="input" value="${rc.turno ? '' : rc.dia}" onchange="setFechaCierre(this.value)">
         <button class="pri" onclick="imprimirCierre()">Imprimir cierre</button>
         <button class="pri" onclick="exportarExcel()">Descargar Excel</button>
         <input id="mesExcel" type="month" class="input" style="width:170px"> <button class="pri" onclick="exportarMes()">Excel del mes</button>
@@ -973,9 +1063,8 @@ function renderCierre(){
     </div>
 
     <div class="card" style="margin-bottom:12px">
-      <div class="row"><span>Apertura de caja</span><b>${S.caja && S.caja.apertura ? fechaHora(S.caja.apertura) : 'No registrada'}</b></div>
-      <div class="row"><span>Cierre de caja</span><b>${S.caja && S.caja.cierre ? fechaHora(S.caja.cierre) : 'Pendiente'}</b></div>
-      <div class="acciones noprint" style="margin-top:8px"><button class="pri" onclick="cerrarCaja()">Registrar cierre de caja</button></div>
+      <div class="row"><span>Período</span><b>${rc.turno ? fechaCorta(rc.turno.apertura) + ' → ' + (rc.turno.cierre ? fechaCorta(rc.turno.cierre) : 'en curso') : 'Día completo ' + rc.dia}</b></div>
+      <div class="acciones noprint" style="margin-top:8px"><button class="pri" onclick="abrirModalCaja('cerrar')">Registrar cierre de caja</button></div>
     </div>
 
     ${renderDiasGuardados()}
@@ -1058,8 +1147,9 @@ function imprimirCierre(){
 window.addEventListener('afterprint', () => document.body.classList.remove('pc'));
 
 function exportarExcel(periodo){
-  const dia = periodo || S.fechaCierre || hoy();
-  const vs = S.ventas.filter(v => diaDe(v.fecha).startsWith(dia)).sort((a,b) => new Date(a.fecha) - new Date(b.fecha));
+  const r = periodo ? (periodo.length === 7 ? rangoMes(periodo) : rangoDia(periodo)) : rangoCierreActual();
+  const dia = r.etiqueta;
+  const vs = S.ventas.filter(v => enRango(v.fecha, r)).sort((a,b) => new Date(a.fecha) - new Date(b.fecha));
   const suma = k => vs.reduce((a,v) => a + (v[k] || 0), 0);
   const totalCobrado = vs.reduce((a,v) => a + v.total, 0);
   const txt = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -1080,8 +1170,8 @@ function exportarExcel(periodo){
     ['Menores de 5 años', suma('pequenos')],
     ['Personas total', suma('personas')],
     ['Total cobrado', money(totalCobrado)],
-    ['Apertura de caja', S.caja && S.caja.apertura ? fechaHora(S.caja.apertura) : 'No registrada'],
-    ['Cierre de caja', S.caja && S.caja.cierre ? fechaHora(S.caja.cierre) : 'Pendiente']
+    ['Desde', r.turno ? fechaHora(r.turno.apertura) : 'Inicio del día ' + r.dia],
+    ['Hasta', r.turno ? (r.turno.cierre ? fechaHora(r.turno.cierre) : 'En curso') : 'Fin del día ' + r.dia]
   ];
 
   const cobros = vs.map(v => [diaDe(v.fecha), hora(v.fecha), v.mesa, v.mozo || '', n(v.adultos ?? v.personas), n(v.ninos || 0), n(v.pequenos || 0), n(v.personas), textoPagos(v), money(v.total)]);
@@ -1099,7 +1189,7 @@ function exportarExcel(periodo){
   vs.forEach(v => (v.items || []).forEach(i => { cons[i.n] = cons[i.n] || {c:0,t:0}; cons[i.n].c += i.c; cons[i.n].t += i.p * i.c; }));
   const filasCons = Object.entries(cons).sort((a,b) => b[1].t - a[1].t).map(([k,o]) => [k, o.c, money(o.t)]);
 
-  const gastosDia = (S.gastos || []).filter(g => g.fecha.startsWith(dia)).sort((a,b) => new Date(a.cargado) - new Date(b.cargado));
+  const gastosDia = (S.gastos || []).filter(g => enRango(g.cargado, r)).sort((a,b) => new Date(a.cargado) - new Date(b.cargado));
   const totalGastos = gastosDia.reduce((a,g) => a + g.monto, 0);
   const cuerpo = `
     <h1>La Maison Buffet</h1>
@@ -1129,7 +1219,7 @@ function exportarExcel(periodo){
   const blob = new Blob(['\uFEFF' + html], {type:'application/vnd.ms-excel;charset=utf-8'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'reporte-' + dia + '.xls';
+  a.download = 'reporte-' + r.clave + '.xls';
   document.body.appendChild(a); a.click(); a.remove();
 }
 
@@ -1148,7 +1238,7 @@ function aplicarRespaldo(txt){
     const d = JSON.parse(txt);
     if(!d.mesas || !d.productos || !d.ventas || !d.config) throw new Error('formato');
     if(!confirm('Esto reemplaza TODOS los datos actuales por los del respaldo. ¿Continuar?')) return;
-    S.config = d.config; S.productos = d.productos; S.mesas = d.mesas; S.ventas = d.ventas; S.caja = d.caja || null; S.dias = d.dias || {}; S.gastos = d.gastos || [];
+    S.config = d.config; S.productos = d.productos; S.mesas = d.mesas; S.ventas = d.ventas; S.caja = d.caja || null; S.dias = d.dias || {}; S.gastos = d.gastos || []; S.cajas = d.cajas || [];
     S.sel = null;
     renderAll();
     alert('Respaldo importado correctamente.');
@@ -1180,7 +1270,7 @@ function mostrarPegar(){
 
 /* ---------- Render general ---------- */
 function renderNav(){
-  const nCob = S.ventas.filter(v => diaDe(v.fecha) === hoy()).length;
+  const nCob = S.ventas.filter(v => enRango(v.fecha, rangoActivo())).length;
   if($('btnCobradas')) $('btnCobradas').textContent = 'Mesas cobradas (' + nCob + ')';
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.v === S.vista));
   $('precio').value = S.config.precio;
@@ -1192,7 +1282,7 @@ function renderNav(){
 function renderAll(){
   normalizarMozos();
   S.mesas.forEach(ensureMesa);
-  if(!S.caja) S.caja = {apertura:null, cierre:null};
+  normalizarCajas();
   if(!S.dias) S.dias = {};
   if(!S.gastos) S.gastos = [];
   if(S.config.precioNino == null) S.config.precioNino = 0;
@@ -1241,7 +1331,7 @@ function iniciarSupabase(){
     SB = window.supabase.createClient(SUPA_URL, SUPA_KEY);
   }
 }
-function payloadActual(){ return {config:S.config, productos:S.productos, mesas:S.mesas, ventas:S.ventas, caja:S.caja, dias:S.dias, gastos:S.gastos}; }
+function payloadActual(){ return {config:S.config, productos:S.productos, mesas:S.mesas, ventas:S.ventas, caja:S.caja, dias:S.dias, gastos:S.gastos, cajas:S.cajas}; }
 function programarGuardadoNube(){
   if(!SB || !NUBE_LISTA) return;
   clearTimeout(saveTimer);
@@ -1255,7 +1345,7 @@ async function cargarDeNube(){
   if(error){ alert('No se pudo leer la nube: ' + error.message); return false; }
   if(data && data.data){
     const d = data.data;
-    S.config = d.config; S.productos = d.productos; S.mesas = d.mesas; S.ventas = d.ventas || []; S.caja = d.caja || null; S.dias = d.dias || {}; S.gastos = d.gastos || [];
+    S.config = d.config; S.productos = d.productos; S.mesas = d.mesas; S.ventas = d.ventas || []; S.caja = d.caja || null; S.dias = d.dias || {}; S.gastos = d.gastos || []; S.cajas = d.cajas || [];
   }
   return true;
 }
@@ -1282,7 +1372,7 @@ function exportarMes(){
 
 if(!cargar()){
   const d = datosIniciales();
-  S.config = d.config; S.productos = d.productos; S.mesas = d.mesas; S.ventas = d.ventas; S.caja = d.caja || null; S.dias = d.dias || {}; S.gastos = d.gastos || [];
+  S.config = d.config; S.productos = d.productos; S.mesas = d.mesas; S.ventas = d.ventas; S.caja = d.caja || null; S.dias = d.dias || {}; S.gastos = d.gastos || []; S.cajas = d.cajas || [];
 }
 renderAll();
 iniciarSupabase();
